@@ -20,7 +20,8 @@ Typical use::
 from ._core import fisher_combine, quantise_bank, robust_sd
 from .datasets import DOW_LEVELS, MONTH_LEVELS, dummies, load_itaload
 from .diagnostics import calibration_tests, md_test
-from .learners import (lm_model_fn, lm_predict_fn, make_rf, make_svm, make_xgb,
+from .learners import (GarchFit, garch_model_fn, garch_predict_fn, lm_model_fn,
+                       lm_predict_fn, make_garch, make_rf, make_svm, make_xgb,
                        rf_predict_fn, svm_predict_fn, xgb_predict_fn)
 from .model import PathEnsemble, ScenarioModel, ScenarioTree
 from .scores import es_score, vs_score
@@ -34,4 +35,5 @@ __all__ = [
     "load_itaload", "dummies", "DOW_LEVELS", "MONTH_LEVELS",
     "lm_model_fn", "lm_predict_fn", "make_rf", "rf_predict_fn",
     "make_svm", "svm_predict_fn", "make_xgb", "xgb_predict_fn",
+    "garch_model_fn", "make_garch", "garch_predict_fn", "GarchFit",
 ]

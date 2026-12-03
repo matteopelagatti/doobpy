@@ -19,8 +19,11 @@ from ._core import (
     bank_and_scale,
     build_lag_matrix,
     check_transform,
+    format_lags,
     make_folds,
     quantise_bank,
+    raw_variance,
+    residual_state,
 )
 from .diagnostics import calibration_tests, md_test
 from .scores import es_score, vs_score
@@ -115,6 +118,7 @@ class _Spec:
     y_last: float
     sq_series: np.ndarray
     n_xreg: int
+    res_series: np.ndarray = None
     tau: float = np.nan
     trained: dict = field(default_factory=dict)
 
@@ -136,11 +140,22 @@ class ScenarioModel:
         Applied to ``y`` before modelling; paths are mapped back automatically.
     difference : bool
         Model the first difference of the transformed series.
-    var_target : {'squared', 'logabs'}
-        Response of the conditional-scale regression.
-    vlag_source : {'y', 'sq_res'}
-        State of the conditional-scale model.  ``'y'`` keeps the state fully
-        observed, which is what the asymptotic analysis assumes.
+    var_target : {'squared', 'logabs', 'resid'}
+        Response handed to the conditional-scale learner: the squared
+        residuals, their log absolute value, or the signed first-step residuals
+        themselves.  ``'resid'`` is for learners that choose their own loss --
+        a GARCH-type model fitted by Gaussian QML such as
+        :func:`garch_model_fn`, for instance.  With ``'squared'`` and
+        ``'resid'`` the predict function returns a conditional *variance*;
+        with ``'logabs'``, a log standard deviation.
+    vlag_source : {'y', 'sq_res', 'res'}
+        State of the conditional-scale model: lags of the modelling series,
+        of the squared residuals, or of the signed residuals.  ``'y'`` keeps
+        the state fully observed, which is what the asymptotic analysis
+        assumes; ``'res'`` is what GARCH-type learners need (the sign is what
+        an asymmetric, leverage term responds to).  With ``'sq_res'`` and
+        ``'res'`` the lags are of out-of-fold residuals when fitting and of
+        the simulated innovations when simulating.
     n_folds, fold_length, purge, trim_q
     sigma_floor_frac, sigma_ceiling_mult
         Operational form of the assumption that the conditional scale is bounded
@@ -174,10 +189,10 @@ class ScenarioModel:
         sigma_ceiling_mult=3.0,
         random_state=None,
     ):
-        if var_target not in ("squared", "logabs"):
-            raise ValueError("var_target must be 'squared' or 'logabs'")
-        if vlag_source not in ("y", "sq_res"):
-            raise ValueError("vlag_source must be 'y' or 'sq_res'")
+        if var_target not in ("squared", "logabs", "resid"):
+            raise ValueError("var_target must be 'squared', 'logabs' or 'resid'")
+        if vlag_source not in ("y", "sq_res", "res"):
+            raise ValueError("vlag_source must be 'y', 'sq_res' or 'res'")
         self.horizon = int(horizon)
         self.mean_model_fn = mean_model_fn
         self.predict_mean_fn = predict_mean_fn
@@ -237,7 +252,7 @@ class ScenarioModel:
         def xr(idx):
             return None if xreg_hist is None else xreg_hist[np.asarray(idx, int), :]
 
-        M = (M_m + M_v if (has_var and self.vlag_source == "sq_res")
+        M = (M_m + M_v if (has_var and self.vlag_source in ("sq_res", "res"))
              else max(M_m, M_v) if has_var else M_m)
         purge = M if self.purge is None else int(self.purge)
         usable = np.arange(M, n_w, dtype=int)
@@ -278,6 +293,8 @@ class ScenarioModel:
         else:
             if self.var_target == "squared":
                 resp = oof_resid ** 2
+            elif self.var_target == "resid":
+                resp = oof_resid.copy()
             else:
                 a = np.abs(oof_resid[fitted_idx])
                 a = a[np.isfinite(a) & (a > 0)]
@@ -292,7 +309,7 @@ class ScenarioModel:
                     return i
             else:
                 sq = np.full(n_w, np.nan)
-                sq[fitted_idx] = oof_resid[fitted_idx] ** 2
+                sq[fitted_idx] = residual_state(self.vlag_source, oof_resid[fitted_idx])
                 def vlag_of(i):
                     return build_lag_matrix(sq, i, vlags)
                 def keep_ok(i):
@@ -316,11 +333,7 @@ class ScenarioModel:
                     self.predict_variance_fn(vm, vlag_of(fo), xr(fo)), len(fo))
 
             valid = fitted_idx[np.isfinite(oof_g[fitted_idx])]
-            if self.var_target == "squared":
-                oof_vraw[valid] = np.maximum(oof_g[valid], EPS)
-            else:
-                lam = np.clip(oof_g[valid], -LAM_CAP, LAM_CAP)
-                oof_vraw[valid] = np.maximum(np.exp(2.0 * lam), EPS)
+            oof_vraw[valid] = np.maximum(raw_variance(self.var_target, oof_g[valid]), EPS)
             fitted_idx = valid
 
         idx = fitted_idx[np.isfinite(oof_vraw[fitted_idx]) & np.isfinite(oof_resid[fitted_idx])]
@@ -328,16 +341,21 @@ class ScenarioModel:
             oof_resid, oof_vraw, idx, self.sigma_floor_frac, self.sigma_ceiling_mult)
 
         sq_series = np.where(np.isfinite(oof_resid), oof_resid ** 2, np.nan)
+        res_series = np.where(np.isfinite(oof_resid), oof_resid, np.nan)
 
         # -- full-sample refit (scale on OUT-OF-FOLD responses) ---------------
         full_mean = self.mean_model_fn(
             w[usable], build_lag_matrix(w, usable, self.mlags), xr(usable))
         full_var = None
         if has_var:
-            resp_full = (oof_resid[bank_idx] ** 2 if self.var_target == "squared"
-                         else np.log(np.maximum(np.abs(oof_resid[bank_idx]), tau)))
-            Xf = (build_lag_matrix(w, bank_idx, vlags) if self.vlag_source == "y"
-                  else build_lag_matrix(sq_series, bank_idx, vlags))
+            resp_full = {
+                "squared": lambda: oof_resid[bank_idx] ** 2,
+                "resid": lambda: oof_resid[bank_idx],
+                "logabs": lambda: np.log(np.maximum(np.abs(oof_resid[bank_idx]), tau)),
+            }[self.var_target]()
+            Xf = build_lag_matrix(
+                {"y": w, "sq_res": sq_series, "res": res_series}[self.vlag_source],
+                bank_idx, vlags)
             good = np.all(np.isfinite(Xf), axis=1) & np.isfinite(resp_full)
             full_var = self.variance_model_fn(resp_full[good], Xf[good], xr(bank_idx[good]))
 
@@ -349,7 +367,8 @@ class ScenarioModel:
             var_target=self.var_target, vlag_source=self.vlag_source,
             c_hat=c_hat, const_v=const_v, s_lo=s_lo, s_hi=s_hi,
             fwd=fwd, inv=inv, w=w, y_last=float(y_t[-1]), sq_series=sq_series,
-            n_xreg=0 if xreg_hist is None else xreg_hist.shape[1], tau=tau,
+            n_xreg=0 if xreg_hist is None else xreg_hist.shape[1],
+            res_series=res_series, tau=tau,
             trained={"mean": full_mean, "scale": full_var,
                      "fold_mean": mean_models, "fold_scale": var_models},
         )
@@ -388,16 +407,26 @@ class ScenarioModel:
         if not self._fitted:
             raise RuntimeError("call fit() before simulating")
 
-    def _recursion(self, mean_model, var_model, w_hist, sq_hist, pool, eff_h,
+    def _state_series(self):
+        """History of the residual-based state of the scale model, or None."""
+        s = self.spec_
+        if not s.has_var or s.vlag_source == "y":
+            return None
+        return s.sq_series if s.vlag_source == "sq_res" else s.res_series
+
+    def _recursion(self, mean_model, var_model, w_hist, q_hist, pool, eff_h,
                    n_paths, xreg_fut, scale_const, rng):
+        # ``q_hist``: history of the residual-based state of the scale model
+        # (squared or signed residuals, see residual_state), or None.
         s = self.spec_
         nh = w_hist.size
         wb = np.empty((nh + eff_h, n_paths))
         wb[:nh, :] = w_hist[:, None]
-        if s.vlag_source == "sq_res":
-            nq = sq_hist.size
+        res_state = q_hist is not None
+        if res_state:
+            nq = q_hist.size
             qb = np.empty((nq + eff_h, n_paths))
-            qb[:nq, :] = sq_hist[:, None]
+            qb[:nq, :] = q_hist[:, None]
         draws = rng.choice(pool, size=(eff_h, n_paths), replace=True)
 
         for t in range(eff_h):
@@ -414,12 +443,11 @@ class ScenarioModel:
                       else qb[[nq + t - L for L in s.vlags], :].T)
                 g = as_1d(s.predict_variance_fn(var_model, vl, xt), n_paths)
                 g = np.where(np.isfinite(g), g, 0.0)
-                v_raw = (np.maximum(g, EPS) if s.var_target == "squared"
-                         else np.exp(2.0 * np.clip(g, -LAM_CAP, LAM_CAP)))
+                v_raw = raw_variance(s.var_target, g)
             sd_t = scale_const * np.clip(np.sqrt(v_raw), s.s_lo, s.s_hi)
             wb[iy, :] = mt + sd_t * draws[t]
-            if s.vlag_source == "sq_res":
-                qb[nq + t, :] = (wb[iy, :] - mt) ** 2
+            if res_state:
+                qb[nq + t, :] = residual_state(s.vlag_source, wb[iy, :] - mt)
         return wb[nh:nh + eff_h, :]
 
     def _to_original(self, raw, ref):
@@ -431,6 +459,7 @@ class ScenarioModel:
         s = self.spec_
         rng = np.random.default_rng(self.random_state)
         windows, windows_model, es, vs = [], [], [], []
+        q_all = self._state_series()
         for k, fold in enumerate(self.folds):
             start, eff_h = int(fold[0]), int(fold.size)
             keep = ~np.isin(self.bank_idx, fold)
@@ -442,7 +471,7 @@ class ScenarioModel:
                 pool, scale = self.bank, s.c_hat
             raw = self._recursion(
                 s.trained["fold_mean"][k], s.trained["fold_scale"][k],
-                s.w[:start], s.sq_series[:start] if s.vlag_source == "sq_res" else None,
+                s.w[:start], None if q_all is None else q_all[:start],
                 pool, eff_h, n_paths,
                 None if self._xreg_hist is None else self._xreg_hist[start:start + eff_h, :],
                 scale, rng)
@@ -496,7 +525,7 @@ class ScenarioModel:
         rng = np.random.default_rng(
             self.random_state if random_state is None else random_state)
         raw = self._recursion(s.trained["mean"], s.trained["scale"], s.w,
-                              s.sq_series if s.vlag_source == "sq_res" else None,
+                              self._state_series(),
                               self.bank, horizon, int(n_paths), xf, s.c_hat, rng)
         pm, po = self._to_original(raw, s.y_last)
         smear = (np.ones(horizon) if s.transform == "none"
@@ -523,13 +552,14 @@ class ScenarioModel:
         xf = self._future_xreg(newxreg, horizon)
 
         Mw = int(max(list(s.mlags) + (list(s.vlags) if s.vlag_source == "y" else [0])))
-        Mq = int(max(s.vlags)) if s.vlag_source == "sq_res" else 0
+        q_all = self._state_series()
+        Mq = 0 if q_all is None else int(max(s.vlags))
         dt = np.dtype([("id", "i8"), ("parent", "i8"), ("stage", "i8"),
                        ("value", "f8"), ("value_model", "f8"),
                        ("cond_prob", "f8"), ("prob", "f8")])
         rows = [np.array([(1, -1, 0, float(s.inv(s.y_last)), s.y_last, 1.0, 1.0)], dtype=dt)]
         states = [{"w": s.w[-Mw:].copy(),
-                   "q": s.sq_series[-Mq:].copy() if Mq else np.empty(0),
+                   "q": q_all[-Mq:].copy() if Mq else np.empty(0),
                    "level": s.y_last, "prob": 1.0, "id": 1}]
         next_id = 2
 
@@ -548,8 +578,7 @@ class ScenarioModel:
                     g = float(as_1d(s.predict_variance_fn(s.trained["scale"], vl, xt), 1)[0])
                     if not np.isfinite(g):
                         g = 0.0
-                    v_raw = (max(g, EPS) if s.var_target == "squared"
-                             else float(np.exp(2.0 * np.clip(g, -LAM_CAP, LAM_CAP))))
+                    v_raw = float(raw_variance(s.var_target, g))
                 sd_t = s.c_hat * float(np.clip(np.sqrt(v_raw), s.s_lo, s.s_hi))
 
                 for j in range(len(atoms)):
@@ -559,7 +588,8 @@ class ScenarioModel:
                                      probs[j], st["prob"] * probs[j]))
                     new_states.append({
                         "w": np.append(st["w"][1:], inc),
-                        "q": np.append(st["q"][1:], (inc - mt) ** 2) if Mq else np.empty(0),
+                        "q": (np.append(st["q"][1:], residual_state(s.vlag_source, inc - mt))
+                              if Mq else np.empty(0)),
                         "level": lvl, "prob": st["prob"] * probs[j], "id": next_id})
                     next_id += 1
             rows.append(np.array(new_rows, dtype=dt))
@@ -585,10 +615,10 @@ class ScenarioModel:
         if not self._fitted:
             return f"ScenarioModel(horizon={self.horizon}, unfitted)"
         s = self.spec_
+        source = {"y": "the series", "sq_res": "squared residuals",
+                  "res": "residuals"}[s.vlag_source]
         scale = ("constant" if not s.has_var
-                 else f"lags {s.vlags.tolist()} on "
-                      f"{'the series' if s.vlag_source == 'y' else 'squared residuals'}, "
-                      f"target={s.var_target}")
-        return (f"ScenarioModel(fitted: {s.w.size} obs, mean lags {s.mlags.tolist()}, "
+                 else f"lags {format_lags(s.vlags)} on {source}, target={s.var_target}")
+        return (f"ScenarioModel(fitted: {s.w.size} obs, mean lags {format_lags(s.mlags)}, "
                 f"scale {scale}, {self.n_folds_} folds of {self.fold_length_}, "
                 f"bank {self.bank.size}, c_hat={self.c_hat:.4f})")

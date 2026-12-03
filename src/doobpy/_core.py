@@ -36,6 +36,43 @@ def check_transform(name, y):
     return TRANSFORMS[name]
 
 
+def residual_state(vlag_source, e):
+    """Residual-based state of the conditional-scale model.
+
+    ``vlag_source='sq_res'`` lags the squared residuals, ``'res'`` the signed
+    ones.  The same map is applied to out-of-fold residuals when fitting and to
+    the simulated innovations when simulating, so the two cannot disagree.
+    """
+    return e ** 2 if vlag_source == "sq_res" else e
+
+
+def raw_variance(var_target, g):
+    """Raw conditional variance from the conditional-scale learner's output.
+
+    ``'squared'`` and ``'resid'`` learners return a variance, ``'logabs'`` a
+    log standard deviation.
+    """
+    g = np.asarray(g, dtype=float)
+    if var_target == "logabs":
+        return np.exp(2.0 * np.clip(g, -LAM_CAP, LAM_CAP))
+    return np.maximum(g, EPS)
+
+
+def format_lags(lags):
+    """``[1, 7, 8, 9, 10]`` -> ``'1, 7-10'``: runs of three or more collapse."""
+    lags = sorted({int(x) for x in np.atleast_1d(lags)})
+    runs, cur = [], [lags[0]]
+    for x in lags[1:]:
+        if x == cur[-1] + 1:
+            cur.append(x)
+        else:
+            runs.append(cur)
+            cur = [x]
+    runs.append(cur)
+    return ", ".join(f"{r[0]}-{r[-1]}" if len(r) >= 3 else ", ".join(map(str, r))
+                     for r in runs)
+
+
 def robust_sd(x):
     """MAD-based scale, with a root-mean-square fallback."""
     x = np.asarray(x, dtype=float)
