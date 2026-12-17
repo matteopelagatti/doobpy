@@ -49,3 +49,32 @@ def test_matches_doobr(quantity):
            zip([1, 5, 25, 50, 75, 95, 99], qs)},
     }
     assert got[quantity] == pytest.approx(exp[quantity], rel=1e-8, abs=1e-8)
+
+
+# ---------------------------------------------------------------------------
+# Cross-language parity of the rank histogram, all three poolings.
+# Same fixture and expected values as doobr's test-golden.R; must match to 1e-9.
+# Two bugs broke this silently before: floating-point bin edges (NumPy closes
+# intervals on the left, R's cut() on the right, so a rank exactly on an edge
+# went to different bins) and an off-by-one in the per-fold variant.
+# ---------------------------------------------------------------------------
+
+RANK_EXPECTED = {
+    "steps":   (7.1979365079, 0.6165197774),
+    "cluster": (1.0423027688, 0.4410538637),
+    "folds":   (10.2793650794, 0.3283461198),
+}
+
+
+def test_rank_histogram_matches_doobr():
+    from doobpy import calibration_tests
+
+    path = pathlib.Path(__file__).parent.parent / "data" / "rank_windows.csv"
+    M = np.loadtxt(path, delimiter=",")
+    h = 10
+    ws = [M[k * h:(k + 1) * h] for k in range(M.shape[0] // h)]
+    for pool, (stat, pval) in RANK_EXPECTED.items():
+        o = calibration_tests(ws, rank_pool=pool)
+        assert o["rank"]["pool"] == pool
+        assert o["rank"]["chi2"] == pytest.approx(stat, abs=1e-9), pool
+        assert o["rank"]["pval"] == pytest.approx(pval, abs=1e-9), pool

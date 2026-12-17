@@ -1,0 +1,46 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "doobpy"
+version = "0.1.0"
+description = "Nonparametric simulation of future sample paths for scenario generation"
+readme = "README.md"
+license = { text = "GPL-3.0-or-later" }
+requires-python = ">=3.9"
+authors = [
+  { name = "Tommaso Ferrario" },
+  { name = "Alan King" },
+  { name = "Enza Messina" },
+  { name = "Matteo Pelagatti" },
+  { name = "Hongyu Zhang" },
+]
+keywords = ["scenario generation", "stochastic programming", "time series",
+            "martingale", "bootstrap"]
+classifiers = [
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Mathematics",
+]
+dependencies = ["numpy>=1.22", "scipy>=1.8"]
+
+[project.optional-dependencies]
+learners = ["scikit-learn>=1.0", "xgboost>=1.6"]
+test = ["pytest>=7", "pandas>=1.4"]
+
+[project.urls]
+Homepage = "https://github.com/matteopelagatti/doobpy"
+Issues = "https://github.com/matteopelagatti/doobpy/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/doobpy"]
+
+# itaload ships as a gzipped CSV inside the package, so it must be included in
+# the wheel explicitly: hatchling copies .py files only.
+[tool.hatch.build.targets.wheel.force-include]
+"src/doobpy/data/itaload.csv.gz" = "doobpy/data/itaload.csv.gz"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

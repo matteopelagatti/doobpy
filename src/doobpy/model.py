@@ -215,11 +215,23 @@ class ScenarioModel:
 
     # ------------------------------------------------------------------ fit --
     def fit(self, y, xreg=None, evaluate=True, n_paths_eval=200,
-            run_md_test=True, md_kwargs=None):
+            run_md_test=True, md_kwargs=None, var_test="standardised"):
         """Fit by purged K-fold cross-fitting.
 
         ``xreg`` has one row per observation of ``y``; future regressors are
         supplied to :meth:`simulate`, not here.
+
+        ``var_test`` sets the form of the step-2 regressand. ``"standardised"``
+        (the default) tests ``E[eps^2 / v - 1 | F] = 0``; ``"raw"`` tests
+        ``E[eps^2 - v | F] = 0``. The two state the same null but are not the
+        same test: with ``eps = sqrt(v) z``, the raw regressand has conditional
+        variance ``v^2 Var(z^2)``, which varies with the state and hence with
+        the lagged values the test regresses on, while the standardised one has
+        the constant conditional variance ``Var(z^2)``. The raw form is badly
+        oversized when the conditional variance varies strongly, and is kept
+        only to reproduce results published before this became the default.
+        Under a constant conditional variance the two differ by a constant
+        factor and give the same p-value for a scale-invariant statistic.
         """
         rng = np.random.default_rng(self.random_state)
         md_kwargs = dict(md_kwargs or {})
@@ -390,13 +402,23 @@ class ScenarioModel:
         self._rng = rng
         self._fitted = True
 
-        self.md_ = {"step1": None, "step2": None}
+        if var_test not in ("standardised", "raw"):
+            raise ValueError("var_test must be 'standardised' or 'raw'")
+        self.md_ = {"step1": None, "step2": None, "var_test": var_test}
         if run_md_test:
             kw = dict(method="random", test="WildBoot", B=499)
             kw.update(md_kwargs)
+            # The step-2 regressand is standardised by the fitted conditional
+            # variance.  eps^2 - v has conditional variance proportional to
+            # v^2, a function of the very lagged values the test regresses on;
+            # eps^2/v - 1 has constant conditional variance.  See DECISIONS.md.
+            e2 = oof_resid[bank_idx] ** 2
+            step2 = (e2 / oof_var[bank_idx] - 1.0 if var_test == "standardised"
+                     else e2 - oof_var[bank_idx])
             self.md_ = {
                 "step1": md_test(oof_resid[bank_idx], **kw),
-                "step2": md_test(oof_resid[bank_idx] ** 2 - oof_var[bank_idx], **kw),
+                "step2": md_test(step2, **kw),
+                "var_test": var_test,
             }
 
         self.eval_ = self._evaluate(n_paths_eval) if evaluate else None

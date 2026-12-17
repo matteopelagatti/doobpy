@@ -124,7 +124,34 @@ def md_test(y, lags=None, zero_mean=True, df=3, q=3, method="additive",
     return float(np.mean(boot >= f_obs))
 
 
-def calibration_tests(windows, vs_p=0.5, alpha=0.05):
+def _cluster_rank_test(per_fold, bin_of, p0, nb):
+    """Cluster-robust rank histogram: folds as clusters.
+
+    Keeps every rank but estimates the covariance of the bin proportions
+    BETWEEN folds, so the within-fold dependence (correlation about 0.35 at
+    adjacent steps) is absorbed rather than assumed away.  That keeps the power
+    the per-fold variant throws away.  Falls back to the pooled chi-square when
+    there are too few folds to estimate the covariance.
+    """
+    K = len(per_fold)
+    q = nb - 1                                   # simplex: drop one bin
+    P = np.array([bin_of(r) / r.size for r in per_fold])
+    if K > q + 1:
+        d = P.mean(axis=0)[:q] - p0[:q]
+        V = np.cov(P[:, :q], rowvar=False) / K
+        try:
+            w = float(d @ np.linalg.solve(V, d))
+        except np.linalg.LinAlgError:
+            w = np.nan
+        if np.isfinite(w) and w >= 0:
+            f = w * (K - q) / (q * (K - 1))
+            return float(_st.f.sf(f, q, K - q)), float(f), "cluster"
+    obs = bin_of(np.concatenate(per_fold))
+    r = _st.chisquare(obs, f_exp=obs.sum() * p0)
+    return float(r.pvalue), float(r.statistic), "pooled (too few folds)"
+
+
+def calibration_tests(windows, vs_p=0.5, alpha=0.05, rank_pool="steps"):
     """Three complementary tests of whether the realised path is distinguishable
     from the simulated ensemble, combined across folds by Fisher's method.
 
@@ -138,23 +165,61 @@ def calibration_tests(windows, vs_p=0.5, alpha=0.05):
     path-level test; a p-value near one means the realised path is *more*
     central than the simulated ones, i.e. the ensemble is too dispersed.
 
-    The pooled rank test treats ranks at adjacent steps within a fold as
-    independent when they are positively dependent, so it is mildly liberal:
-    read it against a baseline from a correctly specified model, not against the
-    nominal level.
+    ``rank_pool`` chooses how the rank histogram handles the dependence between
+    ranks at adjacent steps of one fold:
+
+    ``"steps"``
+        Default, and the historical behaviour: pool all K*h ranks and treat them
+        as independent.  Liberal -- the measured within-fold correlation of
+        consecutive ranks is about 0.35, so under a correctly specified model
+        this rejects 10-15% of the time at a nominal 5%.  Read it against a
+        baseline, not against ``alpha``.
+    ``"cluster"``
+        Keep every rank, but estimate the covariance of the bin proportions
+        between folds.  Correctly sized, and more powerful than ``"folds"``.
+    ``"folds"``
+        One rank per fold.  Correctly sized, but discards all but one rank per
+        fold.
+
+    All three use null bin probabilities proportional to the number of integer
+    ranks per bin, which are unequal unless the number of bins divides the
+    number of paths plus one.
     """
     windows = list(windows)
     if not windows:
         raise ValueError("no evaluation windows")
     m = windows[0].shape[1] - 1
 
-    ranks = np.concatenate([
-        np.array([np.sum(W[t, 1:] < W[t, 0]) + 1 for t in range(W.shape[0])])
-        for W in windows])
+    if rank_pool not in ("steps", "cluster", "folds"):
+        raise ValueError("rank_pool must be 'steps', 'cluster' or 'folds'")
+    per_fold = [np.array([np.sum(W[t, 1:] < W[t, 0]) + 1 for t in range(W.shape[0])])
+                for W in windows]
+    ranks = np.concatenate(per_fold)
     nb = min(m + 1, 10)
-    edges = np.linspace(0.5, m + 1.5, nb + 1)
-    obs, _ = np.histogram(ranks, bins=edges)
-    chi2, p_rank = _st.chisquare(obs)
+
+    # Bin by exact integer arithmetic rather than floating-point edges.  With a
+    # histogram the interval closure decides where a rank sitting exactly on an
+    # edge lands, and NumPy and R close intervals on opposite sides -- which
+    # silently broke doobpy/doobr agreement.  This form has no edge cases.
+    def bin_of(x):
+        return np.bincount((np.asarray(x, dtype=np.int64) - 1) * nb // (m + 1),
+                           minlength=nb)
+
+    # Null bin probabilities are proportional to the number of INTEGER ranks in
+    # each bin.  With m + 1 ranks and nb bins these are equal only when nb
+    # divides m + 1; assuming 1/nb otherwise biases the test.
+    cnt = bin_of(np.arange(1, m + 2))
+    p0 = cnt / cnt.sum()
+
+    pool_used = rank_pool
+    if rank_pool == "cluster":
+        p_rank, chi2, pool_used = _cluster_rank_test(per_fold, bin_of, p0, nb)
+    else:
+        src = (ranks if rank_pool == "steps"
+               else np.array([r[r.size // 2] for r in per_fold]))
+        obs = bin_of(src)
+        res = _st.chisquare(obs, f_exp=obs.sum() * p0)
+        chi2, p_rank = float(res.statistic), float(res.pvalue)
 
     def perm(kind):
         ps = []
@@ -183,6 +248,7 @@ def calibration_tests(windows, vs_p=0.5, alpha=0.05):
 
     return {
         "rank": {"ranks": ranks, "chi2": float(chi2), "pval": float(p_rank),
+                 "pool": pool_used,
                  "reject": p_rank < alpha},
         "perm_es": perm("ES"),
         "perm_vs": perm("VS"),
